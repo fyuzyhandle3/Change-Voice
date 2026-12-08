@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+# личные настройки, записи и звуки пользователя
+settings.json
+recordings/
+sounds/
+# установщик VB-Cable — скачивается с vb-audio.com
+drivers/
