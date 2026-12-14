@@ -38,6 +38,13 @@ PRESETS = [
     ("Пьяный", "🥴", "Голос плывёт", {"vibrato": 0.9, "vibrato_rate": 1.5, "pitch": -1}),
     ("Стадион", "🏟️", "Как диктор на арене", {"echo": 0.3, "echo_time": 450, "echo_fb": 0.3, "reverb": 0.4,
                                                "reverb_size": 0.85, "bass": 2}),
+    ("Эльф", "🧝", "Звонкий сказочный", {"pitch": 6, "chorus": 0.35, "reverb": 0.2, "reverb_size": 0.6}),
+    ("Злодей", "🦹", "Мультяшный злодей", {"pitch": -3, "distortion": 0.15, "bass": 3, "reverb": 0.3,
+                                            "reverb_size": 0.7}),
+    ("Мегафон", "📢", "Кричит в рупор", {"radio": 0.8, "distortion": 0.45, "treble": 3}),
+    ("Под водой", "🌊", "Глухо и булькает", {"treble": -12, "bass": 4, "vibrato": 0.45, "vibrato_rate": 3,
+                                             "chorus": 0.5}),
+    ("Космонавт", "👨‍🚀", "Связь с орбиты", {"radio": 0.6, "bitcrush": 0.12, "reverb": 0.2, "reverb_size": 0.4}),
 ]
 
 

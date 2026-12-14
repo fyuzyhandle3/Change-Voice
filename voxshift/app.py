@@ -10,7 +10,7 @@ import numpy as np
 from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFileDialog, QGridLayout, QHBoxLayout,
-                               QInputDialog, QLabel, QMenu, QMessageBox, QPushButton, QScrollArea,
+                               QInputDialog, QLabel, QMenu, QMessageBox, QPushButton, QScrollArea, QSlider,
                                QStackedWidget, QVBoxLayout, QWidget)
 
 from . import engine as eng
@@ -60,7 +60,12 @@ def synth_sounds():
     t4 = np.arange(int(SR * 1.6)) / SR
     drum = 0.7 * np.random.default_rng(1).standard_normal(len(t4)) * (np.sin(2 * np.pi * 14 * t4) > 0) \
         * np.exp(-((t4 % (1 / 14)) * 60)) * np.minimum(1, (1.6 - t4) * 4)
-    return [("🔇", "Пип (цензура)", beep), ("🚨", "Сирена", siren), ("📯", "Горн", horn), ("🥁", "Дробь", drum)]
+    t5 = np.arange(int(SR * 1.2)) / SR
+    u = np.clip((t5 % 0.3) / 0.22, 0, 1)  # 4 писка по 0.22 с с паузами
+    f5 = 2800 + 3000 * np.sin(np.pi * u) + 500 * np.sin(2 * np.pi * 35 * t5)
+    dolphin = 0.5 * np.sin(2 * np.pi * np.cumsum(f5) / SR) * np.sin(np.pi * u) ** 0.5
+    return [("🔇", "Пип (цензура)", beep), ("🐬", "Дельфин (цензура)", dolphin), ("🚨", "Сирена", siren),
+            ("📯", "Горн", horn), ("🥁", "Дробь", drum)]
 
 
 class HotkeyBridge(QObject):
@@ -101,6 +106,9 @@ class MainWindow(QWidget):
         self.rec_started = None
         self.held = {}       # номер звука -> играющий звук
         self.held_keys = {}  # номер звука -> клавиша, которой его запустили
+        self.pad_grids = {}
+        self.vol_sliders = []
+        self.track = None  # текущий трек Soundpad: [данные, позиция, loop]
 
         self.build()
         self.sync_controls()
@@ -119,7 +127,7 @@ class MainWindow(QWidget):
     def load_settings(self):
         s = {"input": None, "output": None, "monitor_dev": None, "monitor": False, "gate_db": -80.0,
              "in_db": 0.0, "out_db": 0.0, "sound_volume": 0.8, "params": {}, "preset": "Обычный",
-             "user_presets": [], "sounds": [], "enabled": True}
+             "user_presets": [], "sounds": [], "soundpad": [], "enabled": True}
         try:
             s.update(json.loads(SETTINGS.read_text(encoding="utf-8")))
         except (OSError, ValueError):
@@ -146,7 +154,8 @@ class MainWindow(QWidget):
         content.setSpacing(18)
         content.addLayout(self.build_header())
         self.pages = QStackedWidget()
-        for page in (self.page_voice(), self.page_effects(), self.page_sounds(), self.page_settings()):
+        for page in (self.page_voice(), self.page_effects(), self.page_sounds("sounds"), self.page_sounds("soundpad"),
+                     self.page_settings()):
             self.pages.addWidget(page)
         content.addWidget(self.pages, 1)
         root.addLayout(content, 1)
@@ -174,7 +183,7 @@ class MainWindow(QWidget):
 
         self.nav_buttons = []
         group = QButtonGroup(self)
-        for i, text in enumerate(["🎙️   Голос", "🎛️   Эффекты", "🔊   Саундборд", "⚙️   Настройки"]):
+        for i, text in enumerate(["🎙️   Голос", "🎛️   Эффекты", "🔊   Саундборд", "🎵   Soundpad", "⚙️   Настройки"]):
             b = QPushButton(text)
             b.setObjectName("nav")
             b.setCheckable(True)
@@ -244,6 +253,7 @@ class MainWindow(QWidget):
         titles = [("Голос", "Выберите образ или подвиньте высоту голоса"),
                   ("Эффекты", "Тонкая настройка — смешивайте эффекты как хотите"),
                   ("Саундборд", "Звуки прямо в звонок. Горячие клавиши Ctrl+Alt+1…9"),
+                  ("Soundpad", "Нажали — звук играет до конца. Для треков и длинных звуков"),
                   ("Настройки", "Микрофон, вывод в Discord / Telegram, горячие клавиши")]
         self.pages.setCurrentIndex(i)
         self.nav_buttons[i].setChecked(True)
@@ -275,7 +285,7 @@ class MainWindow(QWidget):
         b = QPushButton("Как подключить")
         b.setObjectName("primary")
         b.setCursor(Qt.PointingHandCursor)
-        b.clicked.connect(lambda: self.set_page(3))
+        b.clicked.connect(lambda: self.set_page(4))
         bl.addWidget(b)
         lay.addWidget(self.cable_banner)
 
@@ -451,8 +461,8 @@ class MainWindow(QWidget):
         self.pitch_value.setText("Без изменений" if abs(v) < 0.05 else f"{v:+.1f} полутона")
         self.pitch_slider.set_value(v)
 
-    # ---------- Саундборд ----------
-    def page_sounds(self):
+    # ---------- Саундборд (держать) и Soundpad (один клик — до конца) ----------
+    def page_sounds(self, kind):
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -460,7 +470,7 @@ class MainWindow(QWidget):
         bar = QHBoxLayout()
         add = QPushButton("＋  Добавить звуки")
         add.setObjectName("primary")
-        add.clicked.connect(self.add_sounds)
+        add.clicked.connect(lambda: self.add_sounds(kind))
         stop = QPushButton("⏹  Остановить всё")
         stop.setObjectName("btn")
         stop.clicked.connect(self.engine.stop_sounds)
@@ -469,76 +479,88 @@ class MainWindow(QWidget):
             bar.addWidget(b)
         bar.addStretch()
         bar.addWidget(muted("Громкость звуков", 12))
-        self.vol_slider = ParamSlider("sound_volume", "", 0, 1, "%")
-        self.vol_slider.setFixedWidth(220)
-        self.vol_slider.set_value(self.engine.sound_volume)
-        self.vol_slider.changed.connect(self.set_sound_volume)
-        bar.addWidget(self.vol_slider)
+        vol = ParamSlider("sound_volume", "", 0, 1, "%")
+        vol.setFixedWidth(220)
+        vol.set_value(self.engine.sound_volume)
+        vol.changed.connect(self.set_sound_volume)
+        self.vol_sliders.append(vol)
+        bar.addWidget(vol)
         lay.addLayout(bar)
+        if kind == "soundpad":
+            lay.addWidget(self.build_player())
 
-        self.pad_host = QWidget()
-        self.pad_grid = QGridLayout(self.pad_host)
-        self.pad_grid.setContentsMargins(0, 0, 8, 0)
-        self.pad_grid.setSpacing(12)
-        lay.addWidget(self.scroll(self.pad_host), 1)
-        lay.addWidget(muted("Звук играет, пока держите кнопку или клавишу. Поддерживаются WAV, MP3, OGG, FLAC. Правый клик по своему звуку — удалить. "
+        host = QWidget()
+        self.pad_grids[kind] = QGridLayout(host)
+        self.pad_grids[kind].setContentsMargins(0, 0, 8, 0)
+        self.pad_grids[kind].setSpacing(12)
+        lay.addWidget(self.scroll(host), 1)
+        how = ("Звук играет, пока держите кнопку или клавишу. Звук с «цензура» в названии глушит ваш голос."
+               if kind == "sounds" else "Нажали — звук играет до конца. Подходит для треков и длинных звуков.")
+        lay.addWidget(muted(how + " Поддерживаются WAV, MP3, OGG, FLAC. Правый клик по своему звуку — удалить. "
                             "Звуки слышат собеседники и вы (если включено «Слышать себя»).", 12))
-        self.build_pads()
+        self.build_pads(kind)
         return page
 
-    def pad_items(self):
-        items = [(e, n, data) for e, n, data in self.builtin_sounds]
-        for path in self.settings["sounds"]:
+    def pad_items(self, kind="sounds"):
+        items = list(self.builtin_sounds) if kind == "sounds" else []
+        for path in self.settings[kind]:
             items.append(("🎵", Path(path).stem, path))
         return items
 
-    def build_pads(self):
-        while self.pad_grid.count():
-            self.pad_grid.takeAt(0).widget().deleteLater()
-        for i, (emoji, name, src) in enumerate(self.pad_items()):
+    def build_pads(self, kind):
+        grid = self.pad_grids[kind]
+        while grid.count():
+            grid.takeAt(0).widget().deleteLater()
+        for i, (emoji, name, src) in enumerate(self.pad_items(kind)):
             b = QPushButton()
             b.setObjectName("pad")
             b.setCursor(Qt.PointingHandCursor)
             b.setFixedHeight(120)
             bl = QVBoxLayout(b)
             bl.setSpacing(4)
+            key = f"Ctrl+Alt+{i + 1}" if kind == "sounds" and i < 9 else ""
             for text, css in ((emoji, "font-size:30px;"), (name, "font-size:14px; font-weight:700;"),
-                              (f"Ctrl+Alt+{i + 1}" if i < 9 else "", "font-size:11px; color:#8a93a6;")):
+                              (key, "font-size:11px; color:#8a93a6;")):
                 lb = QLabel(text)
                 lb.setAlignment(Qt.AlignCenter)
                 lb.setStyleSheet(css)
                 lb.setAttribute(Qt.WA_TransparentForMouseEvents)
                 bl.addWidget(lb)
-            b.pressed.connect(lambda i=i: self.press_pad(i))
-            b.released.connect(lambda i=i: self.release_pad(i))
+            if kind == "sounds":
+                b.pressed.connect(lambda i=i: self.press_pad(i))
+                b.released.connect(lambda i=i: self.release_pad(i))
+            else:
+                b.clicked.connect(lambda _=False, i=i: self.play_track(i))
             if isinstance(src, str):
                 b.setContextMenuPolicy(Qt.CustomContextMenu)
-                b.customContextMenuRequested.connect(lambda _pos, p=src, b=b: self.pad_menu(p, b))
-            self.pad_grid.addWidget(b, i // 5, i % 5)
-        self.pad_grid.setRowStretch(self.pad_grid.rowCount(), 1)
+                b.customContextMenuRequested.connect(lambda _pos, p=src, b=b: self.pad_menu(kind, p, b))
+            grid.addWidget(b, i // 5, i % 5)
+        grid.setRowStretch(grid.rowCount(), 1)
+        for c in range(5):
+            grid.setColumnStretch(c, 1)
 
-    def pad_menu(self, path, button):
+    def pad_menu(self, kind, path, button):
         m = QMenu(self)
         act = m.addAction("🗑  Удалить звук")
         if m.exec(button.mapToGlobal(button.rect().center())) == act:
-            self.settings["sounds"].remove(path)
+            self.settings[kind].remove(path)
             self.save_settings()
-            self.build_pads()
+            self.build_pads(kind)
 
-    def add_sounds(self):
+    def add_sounds(self, kind):
         files, _ = QFileDialog.getOpenFileNames(self, "Выберите звуки", "", "Аудио (*.wav *.mp3 *.ogg *.flac)")
         SOUNDS_DIR.mkdir(exist_ok=True)
         for f in files:
             dst = SOUNDS_DIR / Path(f).name
             if Path(f).resolve() != dst.resolve():
                 shutil.copy(f, dst)
-            if str(dst) not in self.settings["sounds"]:
-                self.settings["sounds"].append(str(dst))
+            if str(dst) not in self.settings[kind]:
+                self.settings[kind].append(str(dst))
         self.save_settings()
-        self.build_pads()
+        self.build_pads(kind)
 
-    def play_pad(self, i):
-        items = self.pad_items()
+    def play_pad(self, i, kind="sounds", loop=True):
+        items = self.pad_items(kind)
         if i >= len(items):
             return
         src = items[i][2]
@@ -550,23 +572,91 @@ class MainWindow(QWidget):
                     self.toast(f"Не удалось открыть звук: {e}")
                     return
             src = self.sound_cache[src]
-        return self.engine.play(src.astype(np.float32))
+        return self.engine.play(src.astype(np.float32), loop)
+
+    # ---------- плеер Soundpad ----------
+    def build_player(self):
+        card = Card()
+        row = QHBoxLayout(card)
+        row.setContentsMargins(14, 10, 18, 10)
+        row.setSpacing(12)
+        self.play_btn = QPushButton("▶")
+        self.play_btn.setObjectName("primary")
+        self.play_btn.setFixedSize(44, 44)
+        self.play_btn.setStyleSheet("font-size:15px; padding:0;")
+        self.play_btn.setCursor(Qt.PointingHandCursor)
+        self.play_btn.clicked.connect(self.toggle_track)
+        row.addWidget(self.play_btn)
+        self.track_name = title_label("Выберите трек", 14)
+        self.track_name.setFixedWidth(220)
+        row.addWidget(self.track_name)
+        self.track_time = muted("0:00", 12)
+        row.addWidget(self.track_time)
+        self.seek = QSlider(Qt.Horizontal)
+        self.seek.setRange(0, 1000)
+        self.seek.setPageStep(50)  # клик по полоске — прыжок на 5%
+        self.seek.valueChanged.connect(self.seek_track)  # сигнал идёт только от пользователя, см. update_player
+        row.addWidget(self.seek, 1)
+        self.track_len = muted("0:00", 12)
+        row.addWidget(self.track_len)
+        return card
+
+    def play_track(self, i):
+        if self.track:
+            self.engine.stop_sound(self.track)  # новый трек заменяет текущий
+        self.track = self.play_pad(i, "soundpad", loop=False)
+        if self.track:
+            self.track_name.setText(self.pad_items("soundpad")[i][1])
+
+    def toggle_track(self):
+        t = self.track
+        if not t:
+            return
+        if self.engine.is_playing(t):
+            self.engine.stop_sound(t)
+        else:
+            if t[1] >= len(t[0]) - 1:
+                self.engine.seek(t, 0)  # трек доиграл — начинаем сначала
+            self.engine.resume(t)
+
+    def seek_track(self):
+        if self.track:
+            self.engine.seek(self.track, self.seek.value() / 1000 * len(self.track[0]))
+
+    def update_player(self):
+        t = self.track
+        if not t or not hasattr(self, "seek"):
+            return
+        fmt = lambda n: f"{int(n / SR) // 60}:{int(n / SR) % 60:02d}"  # noqa: E731
+        pos = min(t[1], len(t[0]))
+        if not self.seek.isSliderDown():
+            self.seek.blockSignals(True)
+            self.seek.setValue(int(pos / len(t[0]) * 1000))
+            self.seek.blockSignals(False)
+        self.track_time.setText(fmt(pos))
+        self.track_len.setText(fmt(len(t[0])))
+        self.play_btn.setText("❚❚" if self.engine.is_playing(t) else "▶")
 
     def press_pad(self, i):
         self.release_pad(i)
         self.held[i] = self.play_pad(i)
-        if i == 0:  # первый звук — «Пип (цензура)»
-            self.engine.censor = True
+        self.update_censor()
 
     def release_pad(self, i):
-        if i == 0:
-            self.engine.censor = False
         item = self.held.pop(i, None)
         if item:
             self.engine.stop_sound(item)
+        self.update_censor()
+
+    def update_censor(self):
+        # голос глушится, пока зажат хоть один звук с «цензура» в названии
+        names = [n for _, n, _ in self.pad_items()]
+        self.engine.censor = any(j < len(names) and "цензура" in names[j] for j in self.held)
 
     def set_sound_volume(self, _key, v):
         self.engine.sound_volume = v
+        for s in self.vol_sliders:  # ползунки на обеих вкладках показывают одно значение
+            s.set_value(v)
         self.settings["sound_volume"] = v
         self.save_later()
 
@@ -807,6 +897,7 @@ class MainWindow(QWidget):
         self.meter_out.set_db(e.level_out if e.running else -90)
         self.wave.update()
         self.power.tick()
+        self.update_player()
         for i, vk in list(self.held_keys.items()):
             if not ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000:
                 del self.held_keys[i]

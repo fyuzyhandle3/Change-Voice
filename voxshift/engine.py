@@ -200,15 +200,26 @@ class AudioEngine:
         if not self.playing:
             return mix
         with self.play_lock:
-            for item in self.playing:  # звук крутится по кругу, пока кнопку держат
-                data, pos = item
-                mix += data[(pos + np.arange(n)) % len(data)]
-                item[1] = (pos + n) % len(data)
+            alive = []
+            for item in self.playing:
+                data, pos, loop = item
+                idx = pos + np.arange(n)
+                if loop:  # саундборд: крутится по кругу, пока кнопку держат
+                    mix += data[idx % len(data)]
+                    item[1] = (pos + n) % len(data)
+                    alive.append(item)
+                else:  # soundpad: играет один раз до конца
+                    idx = idx[idx < len(data)]
+                    mix[:len(idx)] += data[idx]
+                    item[1] = pos + n
+                    if item[1] < len(data):
+                        alive.append(item)
+            self.playing = alive
         return mix * self.sound_volume
 
     # ---------- саундборд ----------
-    def play(self, data):
-        item = [data, 0]
+    def play(self, data, loop=True):
+        item = [data, 0, loop]
         with self.play_lock:
             self.playing.append(item)
         return item
@@ -216,6 +227,18 @@ class AudioEngine:
     def stop_sound(self, item):
         with self.play_lock:
             self.playing = [p for p in self.playing if p is not item]
+
+    def is_playing(self, item):
+        return any(p is item for p in self.playing)
+
+    def resume(self, item):
+        with self.play_lock:
+            if not any(p is item for p in self.playing):
+                self.playing.append(item)
+
+    def seek(self, item, pos):
+        with self.play_lock:  # под замком, иначе звуковой поток может перезаписать позицию
+            item[1] = max(0, min(int(pos), len(item[0]) - 1))
 
     def stop_sounds(self):
         with self.play_lock:

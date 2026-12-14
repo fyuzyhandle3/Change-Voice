@@ -36,8 +36,21 @@ for _ in range(5):
 assert np.allclose(m, e.sound_volume), "звук не повторяется"
 e.stop_sound(item)
 assert not e._mix_sounds(512).any(), "звук не остановился"
+# soundpad: один раз до конца и сам исчезает
+e.play(np.ones(1000, np.float32), loop=False)
+assert e._mix_sounds(512).all() and e._mix_sounds(512)[:488].all()
+assert not e._mix_sounds(512).any() and not e.playing, "разовый звук не закончился"
+# плеер soundpad: пауза, продолжение, перемотка
+track = e.play(np.arange(1, 5001, dtype=np.float32), loop=False)
+e.stop_sound(track)
+assert not e.is_playing(track) and not e._mix_sounds(512).any(), "пауза не работает"
+e.seek(track, 4000)
+e.resume(track)
+e.resume(track)  # повторное нажатие не запускает трек дважды
+assert np.isclose(e._mix_sounds(512)[0], 4001 * e.sound_volume), "перемотка не работает"
 
 # цензура: пока держат «Пип», голос с микрофона не проходит
+e.stop_sounds()
 e.censor = True
 e._in_cb(np.full((512, 1), 0.5, np.float32), 512, None, None)
 assert not e.cable_ring.read(512).any(), "голос слышно во время пипа"
