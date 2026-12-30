@@ -1,7 +1,7 @@
 """Самопроверка эффектов: python test_dsp.py"""
 import numpy as np
 
-from voxshift.dsp import SR, VoiceChain
+from voxshift.dsp import SR, PitchShifter, VoiceChain
 from voxshift.presets import GLOBAL_PARAMS, PRESETS, preset_params
 
 t = np.arange(SR * 2) / SR
@@ -26,8 +26,37 @@ for name, _, _, vals in PRESETS:
     if p["pitch"] and not (p["radio"] or p["robot"] or p["echo"]):  # эти эффекты сбивают оценку частоты
         want = 150 * 2 ** (p["pitch"] / 12)
         assert abs(f0(y) - want) / want < 0.1, (name, f0(y), want)
+# ровная нота после сдвига высоты остаётся ровной, не «ходит волной»
+note = sum(np.sin(2 * np.pi * 220 * k * t) / k for k in range(1, 12)).astype(np.float32) * 0.2
+for st in (-10, -7, -4, 3, 5, 7, 9, 12):
+    ps = PitchShifter()
+    y = np.concatenate([ps.process(note[s:s + 256], st) for s in range(0, len(note), 256)])[SR:]
+    loud = np.sqrt((y[:len(y) // 960 * 960].reshape(-1, 960) ** 2).mean(axis=1))
+    lo, hi = np.percentile(loud, [5, 95])
+    assert 20 * np.log10(hi / lo) < 2, (st, "громкость ходит волной")
+
+# резкие движения ползунка высоты не ломают обработку
+rng = np.random.default_rng(0)
+ps = PitchShifter()
+for s in range(0, len(note) - 256, 256):
+    assert np.isfinite(ps.process(note[s:s + 256], rng.uniform(-12, 12))).all()
+
 # саундборд: звук крутится по кругу, пока его держат, и замолкает после отпускания
-from voxshift.engine import AudioEngine  # noqa: E402
+from voxshift.engine import BLOCK, AudioEngine, Ring  # noqa: E402
+
+# часы устройств расходятся на 0.7% в обе стороны: нота в кабеле без рывков и дыр
+for drift in (0.993, 1.007):
+    ring, out, due = Ring(BLOCK * 8), [], 0.0
+    tone = np.sin(2 * np.pi * 220 * np.arange(SR * 20) / SR).astype(np.float32)
+    for s in range(0, len(tone) - BLOCK, BLOCK):
+        ring.write(tone[s:s + BLOCK])
+        due += drift
+        while due >= 1:
+            out.append(ring.read(BLOCK))
+            due -= 1
+    y = np.concatenate(out)[SR:]
+    assert np.abs(np.diff(y)).max() < 0.031, (drift, "рывок в звуке")  # у чистой ноты шаг не больше 0.029
+    assert np.sqrt((y[:len(y) // 960 * 960].reshape(-1, 960) ** 2).mean(axis=1)).min() > 0.6, (drift, "дыра")
 
 e = AudioEngine()
 item = e.play(np.ones(1000, np.float32))
@@ -51,7 +80,8 @@ assert np.isclose(e._mix_sounds(512)[0], 4001 * e.sound_volume), "перемот
 
 # цензура: пока держат «Пип», голос с микрофона не проходит
 e.stop_sounds()
-e.censor = True
-e._in_cb(np.full((512, 1), 0.5, np.float32), 512, None, None)
-assert not e.cable_ring.read(512).any(), "голос слышно во время пипа"
+for e.censor in (False, True):
+    e.cable_ring.clear()
+    e._in_cb(np.full((512, 1), 0.5, np.float32), 512, None, None)
+    assert e.cable_ring.buf.any() != e.censor, "голос слышно во время пипа"
 print("OK")

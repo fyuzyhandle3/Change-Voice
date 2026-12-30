@@ -2,6 +2,7 @@
 __pycache__/
 # личные настройки, записи и звуки пользователя
 settings.json
+settings.tmp
 recordings/
 sounds/
 # установщик VB-Cable — скачивается с vb-audio.com

@@ -1,6 +1,7 @@
 """Главное окно VoxShift."""
 import ctypes
 import json
+import os
 import shutil
 import sys
 import time
@@ -26,6 +27,7 @@ SETTINGS = APP_DIR / "settings.json"
 SOUNDS_DIR = APP_DIR / "sounds"
 REC_DIR = APP_DIR / "recordings"
 NO_DEVICE = "— не выбрано —"
+TITLE = "VoxShift — смена голоса"
 
 EFFECTS = [
     ("🤖  Робот", "Металлический звон в голосе",
@@ -86,7 +88,7 @@ class MainWindow(QWidget):
     def __init__(self):
         super().__init__()
         self.setObjectName("root")
-        self.setWindowTitle("VoxShift — смена голоса")
+        self.setWindowTitle(TITLE)
         self.setWindowIcon(QIcon(app_icon_pixmap()))
         self.resize(1180, 760)
         self.setMinimumSize(980, 640)
@@ -140,7 +142,10 @@ class MainWindow(QWidget):
         self.settings["enabled"] = self.engine.enabled
         self.settings["monitor"] = self.engine.monitor
         self.settings["preset"] = self.current_preset
-        SETTINGS.write_text(json.dumps(self.settings, ensure_ascii=False, indent=2), encoding="utf-8")
+        # через временный файл: обрыв посреди записи не сотрёт пресеты и звуки
+        tmp = SETTINGS.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.settings, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, SETTINGS)
 
     # ================= интерфейс =================
     def build(self):
@@ -686,7 +691,7 @@ class MainWindow(QWidget):
         apply.clicked.connect(self.apply_devices)
         refresh = QPushButton("⟳  Обновить список")
         refresh.setObjectName("btn")
-        refresh.clicked.connect(self.fill_devices)
+        refresh.clicked.connect(self.refresh_devices)
         for b in (refresh, apply):
             b.setCursor(Qt.PointingHandCursor)
             btns.addWidget(b)
@@ -795,6 +800,11 @@ class MainWindow(QWidget):
         self.cable_found = cable is not None
         self.cable_banner.setVisible(not self.cable_found or s["output"] is None)
 
+    def refresh_devices(self):
+        self.engine.rescan()
+        self.fill_devices()
+        self.restart_audio()
+
     def apply_devices(self):
         val = lambda c: None if c.currentText() == NO_DEVICE else c.currentText()  # noqa: E731
         self.settings.update(input=val(self.in_combo), output=val(self.out_combo), monitor_dev=val(self.mon_combo))
@@ -881,7 +891,7 @@ class MainWindow(QWidget):
 
     def update_status(self):
         e = self.engine
-        lines = [("🟢 Звук работает" if e.running else "🔴 Звук остановлен"),
+        lines = [("🟢 Звук работает" if e.alive() else "🔴 Звук остановлен: Настройки → Обновить список"),
                  ("🟢 Вывод в звонок: " + self.settings["output"]) if self.settings["output"]
                  else "🟡 Вывод в звонок не выбран"]
         if self.hotkeys_failed():
@@ -929,6 +939,14 @@ class MainWindow(QWidget):
 def main():
     if sys.platform == "win32":
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("VoxShift.VoiceChanger")
+        # второй запуск удвоил бы голос в звонке — вместо этого показываем уже открытое окно
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW(None, False, "VoxShift.VoiceChanger")
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            hwnd = ctypes.windll.user32.FindWindowW(None, TITLE)
+            ctypes.windll.user32.ShowWindow(hwnd, 9)
+            ctypes.windll.user32.SetForegroundWindow(hwnd)
+            return
     app = QApplication(sys.argv)
     app.setStyleSheet(QSS)
     w = MainWindow()

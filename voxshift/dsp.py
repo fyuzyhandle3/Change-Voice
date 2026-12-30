@@ -91,22 +91,54 @@ class ModDelay:
 
 
 class PitchShifter:
-    """Сдвиг высоты двумя «читающими головками» с плавным перекрёстным затуханием. Задержка ~25 мс."""
+    """Сдвиг высоты: читаем с другой скоростью, а при прыжке склеиваем там, где волны совпадают.
 
-    def __init__(self, sr=SR, window_ms=50):
-        self.W = sr * window_ms / 1000
-        self.md = ModDelay(self.W + 2)
-        self.phase = 0.0
+    Без подбора места склейки копии гасят друг друга, и ровная нота «ходит волной».
+    Блок не длиннее CHUNK. Задержка ~10-45 мс.
+    """
+
+    FADE = 512                 # длина склейки
+    HALF = 512                 # половина образца для сравнения
+    JUMP_MIN, JUMP_MAX = 600, 1400  # разброс 800 отсчётов — целый период голоса от 60 Гц
+
+    def __init__(self):
+        self.md = ModDelay(3200)
+        self.d = 1000.0        # задержка текущей головки
+        self.d_new = None      # задержка новой головки, пока идёт склейка
+        self.fade = 0
+
+    def _best_jump(self, sign):
+        """Прыжок (в отсчётах), после которого волна лучше всего продолжает текущую. sign=+1 — назад во времени."""
+        h = self.md.hist
+        p = len(h) - int(self.d)
+        ref = h[p - self.HALF:p + self.HALF]
+        lo, hi = (-self.JUMP_MAX, -self.JUMP_MIN) if sign > 0 else (self.JUMP_MIN, self.JUMP_MAX)
+        region = h[p + lo - self.HALF:p + hi + self.HALF]
+        energy = np.concatenate(([0.0], np.cumsum(region.astype(np.float64) ** 2)))
+        norm = np.sqrt(energy[len(ref):] - energy[:-len(ref)] + 1e-9)
+        return -(lo + int(np.argmax(np.correlate(region, ref, "valid") / norm)))
 
     def process(self, x, semitones):
         n = len(x)
-        ratio = 2 ** (semitones / 12)
-        d1 = (self.phase + (1 - ratio) * np.arange(1, n + 1)) % self.W
-        self.phase = float(d1[-1])
-        d2 = (d1 + self.W / 2) % self.W
-        y1, y2 = self.md.process(x, d1, d2)
-        g1 = np.sin(np.pi * d1 / self.W) ** 2
-        return (y1 * g1 + y2 * (1 - g1)).astype(np.float32)
+        rate = 1 - 2 ** (semitones / 12)  # на сколько меняется задержка за отсчёт
+        if self.d_new is None:
+            if rate < 0 and self.d < self.HALF + 2 - rate * CHUNK:
+                self.d_new = self.d + self._best_jump(+1)
+            elif rate > 0 and self.d > self.JUMP_MAX + self.HALF + 2:
+                self.d_new = self.d + self._best_jump(-1)
+        step = rate * np.arange(1, n + 1)
+        if self.d_new is None:
+            (y,) = self.md.process(x, self.d + step)
+        else:
+            old, new = self.md.process(x, self.d + step, self.d_new + step)
+            w = np.minimum((self.fade + np.arange(1, n + 1)) / self.FADE, 1)
+            y = old * (1 - w) + new * w
+            self.d_new += rate * n
+            self.fade += n
+        self.d += rate * n
+        if self.fade >= self.FADE:
+            self.d, self.d_new, self.fade = self.d_new, None, 0
+        return y.astype(np.float32)
 
 
 class Oscillator:
@@ -183,7 +215,7 @@ class VoiceChain:
     def __init__(self, sr=SR):
         self.sr = sr
         self.gate = Gate(sr)
-        self.pitch = PitchShifter(sr)
+        self.pitch = PitchShifter()
         self.vib_osc = Oscillator(sr)
         self.vib = ModDelay(sr * 0.02)
         self.chorus_osc = Oscillator(sr)

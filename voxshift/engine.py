@@ -15,12 +15,22 @@ CABLE_HINTS = ("cable input", "voicemeeter input", "voicemeeter vaio")
 
 
 class Ring:
-    """Буфер между потоками разных устройств. Ограничивает задержку."""
+    """Буфер между устройствами. Их часы идут с разной скоростью, поэтому чтение чуть ускоряется или
+    замедляется, чтобы держать запас TARGET. Если лишнее просто отрезать, долгая нота идёт рывками."""
+
+    TARGET = BLOCK * 5 // 2
 
     def __init__(self, max_fill):
         self.max_fill = max_fill
-        self.buf = np.zeros(0, np.float32)
         self.lock = threading.Lock()
+        self.clear()
+
+    def clear(self):
+        with self.lock:
+            self.buf = np.zeros(0, np.float32)
+            self.frac = 0.0
+            self.primed = False  # сначала копим запас, потом играем
+            self.avg = float(self.TARGET)
 
     def write(self, x):
         with self.lock:
@@ -28,14 +38,22 @@ class Ring:
 
     def read(self, n):
         with self.lock:
-            out, self.buf = self.buf[:n], self.buf[n:]
-        if len(out) < n:
-            out = np.concatenate((out, np.zeros(n - len(out), np.float32)))
-        return out
-
-    def clear(self):
-        with self.lock:
-            self.buf = np.zeros(0, np.float32)
+            b = self.buf
+            if len(b) >= self.TARGET:
+                self.primed = True
+            self.avg += (len(b) - self.avg) * 0.02  # среднее за ~0.5 с: скорость меняется плавно
+            ratio = 1 + np.clip((self.avg - self.TARGET) / (SR * 1.5), -0.02, 0.02)
+            pos = 1 + self.frac + ratio * np.arange(n + 1)
+            i = pos.astype(np.int64)
+            if not self.primed or i[-1] + 2 >= len(b):
+                self.primed = False
+                return np.zeros(n, np.float32)
+            self.buf = b[i[-1] - 1:]
+            self.frac = float(pos[-1] - i[-1])
+        f = (pos - i)[:-1].astype(np.float32)
+        i = i[:-1]
+        a, y0, y1, c = b[i - 1], b[i], b[i + 1], b[i + 2]  # кубическая интерполяция
+        return y0 + 0.5 * f * (y1 - a + f * (2 * a - 5 * y0 + 4 * y1 - c + f * (3 * (y0 - y1) + c - a)))
 
 
 def _hostapi():
@@ -107,8 +125,8 @@ class AudioEngine:
         self.sound_volume = 0.8
         self.chain = VoiceChain()
         self.streams = []
-        self.cable_ring = Ring(BLOCK * 4)
-        self.mon_ring = Ring(BLOCK * 4)
+        self.cable_ring = Ring(BLOCK * 8)
+        self.mon_ring = Ring(BLOCK * 8)
         self.playing = []  # [массив, позиция]
         self.play_lock = threading.Lock()
         self.level_in = -90.0
@@ -147,6 +165,16 @@ class AudioEngine:
             self.stop()
             self.error = str(e)
             raise
+
+    def alive(self):
+        """False, если устройство отключили (например, сели беспроводные наушники)."""
+        return self.running and all(s.active for s in self.streams)
+
+    def rescan(self):
+        """PortAudio запоминает список устройств при запуске — новые видны только после перезапуска."""
+        self.stop()
+        sd._terminate()
+        sd._initialize()
 
     def _out_stream(self, idx, dev, ring):
         ch = min(2, dev["max_output_channels"])
